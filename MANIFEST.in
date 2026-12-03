@@ -1,0 +1,5 @@
+include LICENSE README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md pyproject.toml
+recursive-include src *.py
+recursive-include tests *.py
+recursive-include examples *.py
+global-exclude __pycache__ *.py[cod] .DS_Store

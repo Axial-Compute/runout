@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "runout"
+version = "0.1.0"
+description = "FP64-exact GPU CAD assembly clearance, continuous swept disassembly, wall-thickness verification, and zero-copy MuJoCo Warp contact on NVIDIA Warp."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "Axial Compute" },
+]
+keywords = ["cad", "bvh", "nvidia-warp", "gpu", "collision-detection", "dfm", "robotics", "assembly", "mujoco"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Manufacturing",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "warp-lang>=1.15",
+]
+
+[project.optional-dependencies]
+boolean = ["manifold3d>=3.0"]
+step = ["nanocct>=8.0; python_version == '3.12'"]
+mujoco = [
+    "mujoco>=4.0.0; python_version >= '3.11'",
+    "mujoco-warp>=4.0.0; python_version >= '3.11'",
+]
+dev = ["pytest>=8.0", "manifold3d>=3.0"]
+
+[project.scripts]
+runout = "runout.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Axial-Compute/runout"
+Repository = "https://github.com/Axial-Compute/runout"
+Issues = "https://github.com/Axial-Compute/runout/issues"
+Changelog = "https://github.com/Axial-Compute/runout/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

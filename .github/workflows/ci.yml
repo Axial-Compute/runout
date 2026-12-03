@@ -1,0 +1,285 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-dist:
+    name: Build & Verify Wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint (ruff)
+        run: |
+          python -m pip install --upgrade pip ruff
+          ruff check --select F,E9 src/ tests/ examples/
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check --strict dist/*
+          python - <<'PY'
+          import glob, tarfile
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = tf.getnames()
+          rel = {"/".join(n.split("/")[1:]) for n in names if "/" in n}
+          for req in (
+              "LICENSE",
+              "README.md",
+              "CHANGELOG.md",
+              "CONTRIBUTING.md",
+              "SECURITY.md",
+              "examples/mujoco_warp_insertion.py",
+          ):
+              assert req in rel, f"Missing {req} in sdist archive"
+          for bad in names:
+              assert "__pycache__" not in bad and not bad.endswith(".pyc") and not bad.endswith(".DS_Store"), (
+                  f"Unwanted file in sdist: {bad}"
+              )
+          PY
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: runout-dist
+          path: dist/*
+
+  test-matrix:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: build-dist
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: runout-dist
+          path: dist
+
+      - name: Install wheel and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl
+          python -m pip install "pytest>=8.0" "manifold3d>=3.0"
+
+      - name: CLI doctor checks (NumPy & Warp CPU)
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          python - <<'PY'
+          import json, subprocess, sys
+          for dev in ("numpy", "cpu"):
+              proc = subprocess.run(
+                  ["runout", "doctor", "--device", dev, "--json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert proc.returncode == 0, f"doctor({dev}) rc={proc.returncode}: {proc.stdout} {proc.stderr}"
+              data = json.loads(proc.stdout)
+              assert data["passed"] is True, data
+              assert data["fp64_self_test"]["passed"] is True, data
+          PY
+
+      - name: Pytest on Warp CPU (device=cpu)
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: pytest -q tests/
+
+      - name: Pytest on pure NumPy (RUNOUT_DISABLE_WARP=1)
+        env:
+          RUNOUT_DISABLE_WARP: "1"
+        run: pytest -q tests/
+
+  test-base-install:
+    name: Base Install Without manifold3d (${{ matrix.os }})
+    needs: build-dist
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: runout-dist
+          path: dist
+
+      - name: Install base wheel only (no optional extras)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl "pytest>=8.0"
+
+      - name: Verify optional extras are absent and base API/CLI work
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          python - <<'PY'
+          import importlib.util, json, subprocess, tempfile
+          from pathlib import Path
+          import numpy as np
+          import runout
+
+          for pkg in ("manifold3d", "nanocct", "OCP", "mujoco", "mujoco_warp"):
+              assert importlib.util.find_spec(pkg) is None, f"Unexpected optional dep installed: {pkg}"
+
+          def box(lo, hi):
+              x0, y0, z0 = lo
+              x1, y1, z1 = hi
+              v = np.array([
+                  [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+                  [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+              ], dtype=np.float64)
+              t = np.array([
+                  [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                  [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+                  [1, 2, 6], [1, 6, 5], [3, 0, 4], [3, 4, 7],
+              ], dtype=np.int32)
+              return v, t
+
+          for dev in ("cpu", "numpy"):
+              va, ta = box((0, 0, 0), (10, 10, 10))
+              vb, tb = box((9, 0, 0), (19, 10, 10))
+              pa = runout.GpuBvhPart.from_mesh("a", va, ta, device=dev)
+              pb = runout.GpuBvhPart.from_mesh("b", vb, tb, device=dev)
+              res = runout.check_assembly_geometry_gpu(
+                  {"a": pa, "b": pb}, compute_overlap_volume=False
+              )
+              assert res.passed is False
+              assert res.min_clearance_mm < -0.99
+
+              wt = runout.check_wall_thickness_gpu(pa, min_wall_mm=2.0, n_samples=200)
+              assert wt.passed is True
+
+              sw = runout.check_removable_gpu(
+                  {"a": pa, "b": pb}, moving="a", outward=(1.0, 0.0, 0.0), travel_mm=20.0
+              )
+              assert sw.passed is False
+
+          with tempfile.TemporaryDirectory() as td:
+              p = Path(td)
+              runout.write_binary_stl(p / "a.stl", *box((0, 0, 0), (10, 10, 10)))
+              runout.write_binary_stl(p / "b.stl", *box((9, 0, 0), (19, 10, 10)))
+              for dev in ("cpu", "numpy"):
+                  proc = subprocess.run(
+                      ["runout", "check", str(p / "a.stl"), str(p / "b.stl"),
+                       "--no-volume", "--device", dev, "--json"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert proc.returncode == 1, f"rc={proc.returncode} out={proc.stdout} err={proc.stderr}"
+                  data = json.loads(proc.stdout)
+                  assert data["passed"] is False
+
+                  proc_exp = subprocess.run(
+                      ["runout", "pair", str(p / "a.stl"), str(p / "b.stl"),
+                       "--export-clash", str(p / "clash.stl"), "--device", dev],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert proc_exp.returncode == 2, f"rc={proc_exp.returncode} err={proc_exp.stderr}"
+                  assert "runout[boolean]" in proc_exp.stderr
+          PY
+
+      - name: Run base-install pytest suite (Warp CPU & pure NumPy)
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          python - <<'PY'
+          import ast, os, pathlib, subprocess, sys
+
+          def requires_top_level_manifold3d(path: pathlib.Path) -> bool:
+              tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+              for node in tree.body:
+                  if isinstance(node, ast.Import):
+                      if any(alias.name == "manifold3d" or alias.name.startswith("manifold3d.") for alias in node.names):
+                          return True
+                  elif isinstance(node, ast.ImportFrom):
+                      if node.module and (node.module == "manifold3d" or node.module.startswith("manifold3d.")):
+                          return True
+              return False
+
+          test_files = [
+              str(path)
+              for path in sorted(pathlib.Path("tests").glob("test_*.py"))
+              if not requires_top_level_manifold3d(path)
+          ]
+          assert test_files, "No base-install test files discovered"
+          print("Running base-install tests (Warp CPU):", test_files)
+          subprocess.run([sys.executable, "-m", "pytest", "-q", *test_files], check=True)
+
+          env_np = os.environ.copy()
+          env_np["RUNOUT_DISABLE_WARP"] = "1"
+          print("Running base-install tests (pure NumPy):", test_files)
+          subprocess.run([sys.executable, "-m", "pytest", "-q", *test_files], env=env_np, check=True)
+          PY
+
+  test-mujoco-cpu:
+    name: MuJoCo Warp CPU Integration (mjw ${{ matrix.mjw-version }})
+    needs: build-dist
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mjw-version: ["4.0.1", "4.1.0"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: runout-dist
+          path: dist
+
+      - name: Install wheel and pinned MuJoCo Warp (${{ matrix.mjw-version }})
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl "pytest>=8.0" "mujoco==${{ matrix.mjw-version }}" "mujoco-warp==${{ matrix.mjw-version }}"
+
+      - name: Run real mujoco-warp CPU integration tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          pytest -q -rs tests/test_mujoco_bridge.py -k "real_mjwarp or not gpu_"
+          python examples/mujoco_warp_insertion.py --allow-cpu --nworld 2 --steps 600
