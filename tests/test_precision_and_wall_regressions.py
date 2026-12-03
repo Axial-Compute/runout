@@ -1105,6 +1105,7 @@ def test_split_weld_failure_certified_travel_zero(device: str) -> None:
     assert r_seq.per_step[0].certified_travel_mm == 0.0
 
 
+@pytest.mark.skipif(not HAS_M3D, reason="manifold3d required for boolean overlap volume")
 @pytest.mark.parametrize("device", DEVICES)
 def test_sliding_sub_nanometer_plate_volume(device: str) -> None:
     """Sliding broadphase must not drop sub-nanometer lateral overlap whose volume exceeds overlap_tol_mm3."""
