@@ -153,7 +153,7 @@ def resolve_device(requested: str | None = None) -> str:
             if req == "cuda" or (req.startswith("cuda:") and req[5:].isdigit()):
                 raise ValueError(
                     f"Device {req!r} requested, but Warp/CUDA is unavailable "
-                    "(install warp-lang with CUDA or use device='numpy')."
+                    '(install warp-lang with CUDA via `pip install "runout[gpu]"` or use device=\'cpu\'/\'numpy\').'
                 )
             raise ValueError(
                 f"Unknown device {req!r}; expected 'auto', 'cuda:0', 'cpu', or 'numpy'."

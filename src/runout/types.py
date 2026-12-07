@@ -388,6 +388,10 @@ class WallThicknessResult:
     sample_points_mm: np.ndarray | None = None
     sample_chords_mm: np.ndarray | None = None
     sample_valid: np.ndarray | None = None
+    sample_origin_tri: np.ndarray | None = None
+    sample_hit_tri: np.ndarray | None = None
+    worst_origin_tri: int | None = None
+    worst_hit_tri: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return a JSON-serializable dictionary representation of this result."""

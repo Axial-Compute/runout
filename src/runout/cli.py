@@ -160,6 +160,8 @@ def _enrich_import_error(exc: ImportError) -> str:
         return f'{msg}. Install with: pip install "runout[step]"'
     if "mujoco" in low and "runout[mujoco]" not in low:
         return f'{msg}. Install with: pip install "runout[mujoco]"'
+    if "warp" in low and "runout[gpu]" not in low:
+        return f'{msg}. Install with: pip install "runout[gpu]"'
     return msg
 
 

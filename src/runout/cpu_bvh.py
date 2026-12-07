@@ -2084,12 +2084,12 @@ def _cpu_raycast_wall_thickness(
     cos_opening: float,
     min_t: float,
     vol_sign: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Spatial-coherent, near-child-first exact FP64 BVH ray-casting for CPU fallback wall thickness.
 
     Uses conservative centered FP32 SoA FMA slabs for fast BVH traversal and strict IEEE-754 FP64
     SoA Möller-Trumbore intersection at every leaf triangle (bit-exact chord lengths).
-    Returns `(chords [R], exit_pts [R, 3], valid_mask [R])`.
+    Returns `(chords [R], exit_pts [R, 3], valid_mask [R], exit_tri [R])`.
     """
     n_r = int(sample_pts.shape[0])
     chords = np.full(n_r, np.inf, dtype=np.float64)
@@ -2098,7 +2098,7 @@ def _cpu_raycast_wall_thickness(
     exit_uv = np.zeros((n_r, 2), dtype=np.float64)
 
     if n_r == 0 or bvh.ord_tri.shape[0] == 0:
-        return chords, exit_pts, np.zeros(n_r, dtype=bool)
+        return chords, exit_pts, np.zeros(n_r, dtype=bool), exit_tri
 
     # Sort rays by BVH leaf order of their origin triangle for strong L1/L2 cache coherence
     r_ord = np.argsort(bvh.inv_order[sample_tri])
@@ -2365,6 +2365,8 @@ def _cpu_raycast_wall_thickness(
         n_ex = np.where((n_len > 1.0e-12)[:, None], n_ex / np.maximum(n_len, 1.0e-12)[:, None], tri_normals[ef])
         open_cos = _dot3_np(d_v, n_ex) * vol_sign
         ok = (flat_align > 1.0e-6) & (open_cos >= cos_opening)
-        valid[vi[~ok]] = False
+        bad_vi = vi[~ok]
+        valid[bad_vi] = False
+        exit_tri[bad_vi] = -1
 
-    return chords, exit_pts, valid
+    return chords, exit_pts, valid, exit_tri

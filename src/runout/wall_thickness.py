@@ -39,6 +39,7 @@ from .kernels_wall import (
     HIST2_BINS,
     HIST2_GROUPS,
     SCALAR_STRIPES,
+    WALL_SUMMARY_LEN,
     _get_wall_warp_kernels,
 )
 from .part import GpuBvhPart, _coerce_part
@@ -223,7 +224,7 @@ def _compute_tri_allocation_gpu(
 
 
 def _get_wall_pinned_host(dev: str) -> tuple[threading.Lock, Any, np.ndarray] | None:
-    """Return a shared per-device `(lock, wp_pinned_16f64, np_view)` avoiding per-part `cudaHostAlloc`."""
+    """Return a shared per-device `(lock, wp_pinned_summary_f64, np_view)` avoiding per-part `cudaHostAlloc`."""
     if not dev.startswith("cuda") or wp is None:
         return None
     ent = _WALL_PINNED_BY_DEV.get(dev)
@@ -232,7 +233,7 @@ def _get_wall_pinned_host(dev: str) -> tuple[threading.Lock, Any, np.ndarray] | 
     with _WALL_PINNED_LOCK:
         ent = _WALL_PINNED_BY_DEV.get(dev)
         if ent is None:
-            buf = wp.empty(16, dtype=wp.float64, device="cpu", pinned=True)
+            buf = wp.empty(WALL_SUMMARY_LEN, dtype=wp.float64, device="cpu", pinned=True)
             ent = (threading.Lock(), buf, buf.numpy())
             _WALL_PINNED_BY_DEV[dev] = ent
         return ent
@@ -589,7 +590,7 @@ def _ensure_gpu_wall_cache(
             entry["wp_q_hi"] = f32_slab[4:7]
             entry["wp_q_inv_span"] = f32_slab[7:10]
 
-            entry["wp_summary_f64"] = wp.empty(16, dtype=wp.float64, device=dev)
+            entry["wp_summary_f64"] = wp.empty(WALL_SUMMARY_LEN, dtype=wp.float64, device=dev)
             pinned_ent = _get_wall_pinned_host(dev)
             if pinned_ent is not None:
                 entry["wp_summary_lock"] = pinned_ent[0]
@@ -861,6 +862,13 @@ def check_wall_thickness_gpu(
                 min_wall_mm=min_wall_mm,
                 max_opening_deg=max_opening_deg,
                 device=active_dev,
+                sample_points_mm=np.zeros((0, 3), dtype=np.float64) if return_samples else None,
+                sample_chords_mm=np.zeros(0, dtype=np.float64) if return_samples else None,
+                sample_valid=np.zeros(0, dtype=bool) if return_samples else None,
+                sample_origin_tri=np.zeros(0, dtype=np.int32) if return_samples else None,
+                sample_hit_tri=np.zeros(0, dtype=np.int32) if return_samples else None,
+                worst_origin_tri=None,
+                worst_hit_tri=None,
             )
 
         wk = _get_wall_warp_kernels()
@@ -1494,10 +1502,23 @@ def check_wall_thickness_gpu(
             sample_pts_out: np.ndarray | None = None
             chords_out: np.ndarray | None = None
             valid_out: np.ndarray | None = None
+            sample_origin_tri_out: np.ndarray | None = None
+            sample_hit_tri_out: np.ndarray | None = None
             if return_samples:
                 sample_pts_out = np.array(cache["wp_sample_pts_f64"].numpy(), dtype=np.float64, copy=True)
                 chords_out = np.array(cache["wp_chords_f64"].numpy(), dtype=np.float64, copy=True)
-                valid_out = (chords_out > min_t) & np.isfinite(chords_out)
+                raw_orig_tri = np.array(cache["wp_ray_st_i32"].numpy(), dtype=np.int32, copy=True)
+                raw_hit_tri = np.array(cache["wp_hit_face_i32"].numpy(), dtype=np.int32, copy=True)
+                valid_out = (
+                    (chords_out > min_t)
+                    & np.isfinite(chords_out)
+                    & (raw_orig_tri >= 0)
+                    & (raw_hit_tri >= 0)
+                )
+                sample_origin_tri_out = raw_orig_tri
+                sample_hit_tri_out = np.where(valid_out, raw_hit_tri, np.int32(-1)).astype(
+                    np.int32, copy=False
+                )
 
         n_valid_hits = int(round(float(summary[0])))
         if n_valid_hits == 0:
@@ -1521,6 +1542,10 @@ def check_wall_thickness_gpu(
                 sample_points_mm=sample_pts_out,
                 sample_chords_mm=chords_out,
                 sample_valid=valid_out,
+                sample_origin_tri=sample_origin_tri_out,
+                sample_hit_tri=sample_hit_tri_out,
+                worst_origin_tri=None,
+                worst_hit_tri=None,
             )
 
         thinnest = float(summary[4])
@@ -1529,6 +1554,10 @@ def check_wall_thickness_gpu(
         p01 = max(thinnest, float(summary[12]))
         p05 = max(p01, float(summary[13]))
         med = max(p05, float(summary[14]))
+        worst_orig_raw = int(round(float(summary[15])))
+        worst_hit_raw = int(round(float(summary[16])))
+        worst_origin_tri: int | None = worst_orig_raw if worst_orig_raw >= 0 else None
+        worst_hit_tri: int | None = worst_hit_raw if worst_hit_raw >= 0 else None
 
         if min_wall_mm is not None:
             n_viols = max(0, int(round(float(summary[1]))))
@@ -1562,6 +1591,10 @@ def check_wall_thickness_gpu(
             sample_points_mm=sample_pts_out,
             sample_chords_mm=chords_out,
             sample_valid=valid_out,
+            sample_origin_tri=sample_origin_tri_out,
+            sample_hit_tri=sample_hit_tri_out,
+            worst_origin_tri=worst_origin_tri,
+            worst_hit_tri=worst_hit_tri,
         )
 
     # Pure-NumPy CPU fallback path (caches deterministic stratified rays per geometry version)
@@ -1621,9 +1654,16 @@ def check_wall_thickness_gpu(
             min_wall_mm=min_wall_mm,
             max_opening_deg=max_opening_deg,
             device=active_dev,
+            sample_points_mm=np.zeros((0, 3), dtype=np.float64) if return_samples else None,
+            sample_chords_mm=np.zeros(0, dtype=np.float64) if return_samples else None,
+            sample_valid=np.zeros(0, dtype=bool) if return_samples else None,
+            sample_origin_tri=np.zeros(0, dtype=np.int32) if return_samples else None,
+            sample_hit_tri=np.zeros(0, dtype=np.int32) if return_samples else None,
+            worst_origin_tri=None,
+            worst_hit_tri=None,
         )
     tri_pts, cpu_bvh = bvh_part._get_cpu_orig_bvh()
-    chords, exit_pts, valid = _cpu_raycast_wall_thickness(
+    chords, exit_pts, valid, exit_tri = _cpu_raycast_wall_thickness(
         tri_pts,
         bvh_part.tri_normals,
         corner_smooth,
@@ -1646,8 +1686,14 @@ def check_wall_thickness_gpu(
                 check_set = np.unique(np.concatenate([check_set, near_viol]))
         mids = 0.5 * (sample_pts[check_set] + exit_pts[check_set])
         is_inside = _cpu_point_in_mesh_parity(mids, tri_pts, cpu_bvh)
-        valid[check_set[~is_inside]] = False
+        rejected = check_set[~is_inside]
+        valid[rejected] = False
+        exit_tri[rejected] = -1
+    valid &= (sample_tri >= 0) & (exit_tri >= 0)
+    exit_tri[~valid] = -1
     sample_pts_out = sample_pts.copy() if return_samples else None
+    sample_origin_tri_out = sample_tri.astype(np.int32, copy=True) if return_samples else None
+    sample_hit_tri_out = exit_tri.astype(np.int32, copy=True) if return_samples else None
 
     n_valid_hits = int(np.count_nonzero(valid))
     if n_valid_hits == 0:
@@ -1671,6 +1717,10 @@ def check_wall_thickness_gpu(
             sample_points_mm=sample_pts_out,
             sample_chords_mm=chords.copy() if return_samples else None,
             sample_valid=valid.copy() if return_samples else None,
+            sample_origin_tri=sample_origin_tri_out,
+            sample_hit_tri=sample_hit_tri_out,
+            worst_origin_tri=None,
+            worst_hit_tri=None,
         )
 
     v_chords = chords[valid]
@@ -1692,6 +1742,8 @@ def check_wall_thickness_gpu(
         float(exit_pts[worst_ray, 1]),
         float(exit_pts[worst_ray, 2]),
     )
+    worst_origin_tri = int(sample_tri[worst_ray])
+    worst_hit_tri = int(exit_tri[worst_ray])
 
     if min_wall_mm is not None:
         viol_eps = min(1.0e-7, 1.0e-5 * float(min_wall_mm))
@@ -1728,4 +1780,11 @@ def check_wall_thickness_gpu(
         sample_points_mm=sample_pts_out,
         sample_chords_mm=chords.copy() if return_samples else None,
         sample_valid=valid.copy() if return_samples else None,
+        sample_origin_tri=sample_origin_tri_out,
+        sample_hit_tri=sample_hit_tri_out,
+        worst_origin_tri=worst_origin_tri,
+        worst_hit_tri=worst_hit_tri,
     )
+
+
+check_wall_thickness = check_wall_thickness_gpu

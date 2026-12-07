@@ -34,7 +34,7 @@ from .mesh_utils import (
     _lazy_manifold3d,
     _project_so3_fp64,
 )
-from .part import GpuBvhPart
+from .part import GpuBvhPart, _coerce_part
 from .runtime import _cpu_worker_count, _ensure_warp_module_loaded, _get_cpu_pool, warp_available
 from .types import PairDistanceResult
 
@@ -5416,8 +5416,13 @@ def pair_distance_gpu(
     max_dist_mm: float | None = None,
     exact: bool = True,
     compute_overlap_volume: bool = False,
+    device: str | None = None,
 ) -> PairDistanceResult:
     """Compute exact FP64 minimum distance & penetration depth between two `GpuBvhPart` solids."""
+    if device is not None or not isinstance(part_a, GpuBvhPart):
+        part_a = _coerce_part(part_a, default_name="part_a", device=device)
+    if device is not None or not isinstance(part_b, GpuBvhPart):
+        part_b = _coerce_part(part_b, default_name="part_b", device=device)
     off = _as_offset3_f64(offset_a_mm, name="offset_a_mm")
     res = _pair_distance_gpu_impl(
         part_a,
@@ -5480,6 +5485,9 @@ def pair_distance_gpu(
         has_strict_crossing=has_cross_out,
         overlap_mm3=ov,
     )
+
+
+check_pair_distance = pair_distance_gpu
 
 
 _ZERO_OFFSET_F64 = np.zeros(3, dtype=np.float64)

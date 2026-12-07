@@ -5391,3 +5391,6 @@ def check_assembly_sequence_gpu(
         per_step=per_step,
         problems=problems,
     )
+
+
+verify_sequence = check_assembly_sequence_gpu

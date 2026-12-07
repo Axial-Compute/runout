@@ -29,10 +29,11 @@ classifiers = [
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
-    "warp-lang>=1.15",
 ]
 
 [project.optional-dependencies]
+gpu = ["warp-lang>=1.15"]
+cuda = ["warp-lang>=1.15"]
 boolean = ["manifold3d>=3.0"]
 step = ["nanocct>=8.0; python_version == '3.12'"]
 mujoco = [

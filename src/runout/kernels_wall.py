@@ -42,6 +42,7 @@ HIST1_GROUPS = 64       # 64 * 32 = 2048
 HIST2_BINS = 4096
 HIST2_GROUPS = 64       # 64 * 64 = 4096
 SCALAR_STRIPES = 64
+WALL_SUMMARY_LEN = 20
 AREA_WEIGHT_MAX_I32 = float(1 << 30)  # legacy export
 AREA_WEIGHT_TOTAL_I64 = float(1 << 50)  # exact in FP64 (<2^53) and safe in int64 sum
 
@@ -1080,6 +1081,8 @@ def _build_wall_warp_kernels_unlocked() -> dict[str, Any]:
             out_summary_f64[1] = wp.float64(stats_i64[2])
             out_summary_f64[2] = wp.float64(stats_i64[3])
             out_summary_f64[3] = wp.float64(stats_i64[1])
+            out_summary_f64[15] = wp.float64(-1.0)
+            out_summary_f64[16] = wp.float64(-1.0)
         if n_valid <= wp.int64(0):
             return
 
@@ -1130,6 +1133,8 @@ def _build_wall_warp_kernels_unlocked() -> dict[str, Any]:
             out_summary_f64[9] = exit_pt[1]
             out_summary_f64[10] = exit_pt[2]
             out_summary_f64[11] = wp.float64(worst_tid)
+            out_summary_f64[15] = wp.float64(st)
+            out_summary_f64[16] = wp.float64(worst_hf)
             return
 
         k = lane - wp.int32(1)

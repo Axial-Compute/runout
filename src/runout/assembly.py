@@ -968,3 +968,4 @@ def check_step_assembly_geometry_gpu(
 
 
 check_assembly_geometry_gpu = check_step_assembly_geometry_gpu
+check_step_assembly = check_step_assembly_geometry_gpu

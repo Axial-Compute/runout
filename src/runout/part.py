@@ -550,6 +550,94 @@ class GpuBvhPart:
         )
 
     @classmethod
+    def from_arrays(
+        cls,
+        *args: Any,
+        name: str | None = None,
+        verts_mm: np.ndarray | None = None,
+        tris: np.ndarray | None = None,
+        vertices: np.ndarray | None = None,
+        triangles: np.ndarray | None = None,
+        transform_4x4: np.ndarray | Sequence[Sequence[float]] | None = None,
+        density_g_mm3: float = 2.70e-3,
+        chord_deflection_mm: float = 0.0,
+        ensure_outward: bool = True,
+        device: str | None = None,
+        max_bvh_edge_mm: float | None = None,
+        bvh_constructor: str = "lbvh",
+        metadata: dict[str, Any] | None = None,
+    ) -> GpuBvhPart:
+        """Construct a :class:`GpuBvhPart` from vertex and triangle NumPy arrays.
+
+        Accepts either ``from_arrays(name, verts_mm, tris, ...)`` or
+        ``from_arrays(verts_mm, tris, name=..., ...)`` as well as keyword forms.
+        """
+        if verts_mm is not None and vertices is not None:
+            raise TypeError("GpuBvhPart.from_arrays got both 'verts_mm' and 'vertices'")
+        if tris is not None and triangles is not None:
+            raise TypeError("GpuBvhPart.from_arrays got both 'tris' and 'triangles'")
+        v_in = verts_mm if verts_mm is not None else vertices
+        t_in = tris if tris is not None else triangles
+        n_in = name
+
+        if len(args) > 3:
+            raise TypeError(
+                f"GpuBvhPart.from_arrays takes at most 3 positional arguments, got {len(args)}"
+            )
+        p_name: str | None = None
+        p_v: Any = None
+        p_t: Any = None
+        if len(args) == 3:
+            if isinstance(args[0], str):
+                p_name, p_v, p_t = args
+            elif isinstance(args[2], str):
+                p_v, p_t, p_name = args
+            else:
+                raise TypeError(
+                    "GpuBvhPart.from_arrays with 3 positional arguments expects "
+                    "(name, verts_mm, tris) or (verts_mm, tris, name)"
+                )
+        elif len(args) == 2:
+            if isinstance(args[0], str):
+                p_name, p_v = args
+            else:
+                p_v, p_t = args
+        elif len(args) == 1:
+            if isinstance(args[0], str):
+                p_name = args[0]
+            else:
+                p_v = args[0]
+
+        if p_name is not None:
+            if n_in is not None:
+                raise TypeError("GpuBvhPart.from_arrays got multiple values for 'name'")
+            n_in = p_name
+        if p_v is not None:
+            if v_in is not None:
+                raise TypeError("GpuBvhPart.from_arrays got multiple values for 'verts_mm'")
+            v_in = p_v
+        if p_t is not None:
+            if t_in is not None:
+                raise TypeError("GpuBvhPart.from_arrays got multiple values for 'tris'")
+            t_in = p_t
+
+        if v_in is None or t_in is None:
+            raise TypeError("GpuBvhPart.from_arrays requires 'verts_mm' and 'tris'")
+        return cls.from_mesh(
+            "part" if n_in is None else str(n_in),
+            v_in,
+            t_in,
+            transform_4x4=transform_4x4,
+            density_g_mm3=density_g_mm3,
+            chord_deflection_mm=chord_deflection_mm,
+            ensure_outward=ensure_outward,
+            device=device,
+            max_bvh_edge_mm=max_bvh_edge_mm,
+            bvh_constructor=bvh_constructor,
+            metadata=metadata,
+        )
+
+    @classmethod
     def from_step(
         cls,
         name: str,
