@@ -3045,47 +3045,128 @@ def _prep_sliding_tris_2d(
     }
 
 
-def _eval_axial_neighbor_z(
-    px: float,
-    py: float,
-    z_ref: float,
+def _eval_axial_neighbor_z_batch(
+    px: np.ndarray,
+    py: np.ndarray,
+    z_ref: np.ndarray,
     want_below: bool,
     data: dict[str, Any],
     sel_idx: np.ndarray,
-) -> float:
-    """Find nearest axial surface hit strictly below (`want_below=True`) or above `z_ref` at `(px, py)`."""
-    if sel_idx.size == 0:
-        return z_ref
+    max_cells: int = 1 << 21,
+) -> np.ndarray:
+    """Nearest axial surface hit strictly below (`want_below=True`) or above `z_ref` at each `(px, py)`; z_ref if none."""
+    out = np.array(z_ref, dtype=np.float64, copy=True)
+    if sel_idx.size == 0 or px.size == 0:
+        return out
     x_lo = data["x_lo"][sel_idx]
     x_hi = data["x_hi"][sel_idx]
     y_lo = data["y_lo"][sel_idx]
     y_hi = data["y_hi"][sel_idx]
-    m = (px >= x_lo - 1.0e-11) & (px <= x_hi + 1.0e-11) & (py >= y_lo - 1.0e-11) & (py <= y_hi + 1.0e-11)
-    if not np.any(m):
-        return z_ref
-    cand = sel_idx[m]
-    v0x = data["v0x"][cand]
-    v0y = data["v0y"][cand]
-    v1x = data["v1x"][cand]
-    v1y = data["v1y"][cand]
-    v2x = data["v2x"][cand]
-    v2y = data["v2y"][cand]
-    a2 = data["area2"][cand]
-    s0 = (v1x - v0x) * (py - v0y) - (v1y - v0y) * (px - v0x)
-    s1 = (v2x - v1x) * (py - v1y) - (v2y - v1y) * (px - v1x)
-    s2 = (v0x - v2x) * (py - v2y) - (v0y - v2y) * (px - v2x)
+    v0x = data["v0x"][sel_idx]
+    v0y = data["v0y"][sel_idx]
+    v1x = data["v1x"][sel_idx]
+    v1y = data["v1y"][sel_idx]
+    v2x = data["v2x"][sel_idx]
+    v2y = data["v2y"][sel_idx]
+    a2 = data["area2"][sel_idx]
     sgn = np.where(a2 >= 0.0, 1.0, -1.0)
     tol = -1.0e-10 * np.abs(a2)
-    inside = (s0 * sgn >= tol) & (s1 * sgn >= tol) & (s2 * sgn >= tol)
-    if not np.any(inside):
-        return z_ref
-    hit = cand[inside]
-    z_vals = data["gx"][hit] * px + data["gy"][hit] * py + data["gz"][hit]
-    if want_below:
-        below = z_vals[z_vals < z_ref - 1.0e-11]
-        return float(np.max(below)) if below.size > 0 else z_ref
-    above = z_vals[z_vals > z_ref + 1.0e-11]
-    return float(np.min(above)) if above.size > 0 else z_ref
+    gx = data["gx"][sel_idx]
+    gy = data["gy"][sel_idx]
+    gz = data["gz"][sel_idx]
+    chunk = max(1, min(512, max_cells // sel_idx.size))  # bounds the (points x tris) masks to ~max_cells
+    for c0 in range(0, px.size, chunk):
+        qx = px[c0 : c0 + chunk, None]
+        qy = py[c0 : c0 + chunk, None]
+        qz = z_ref[c0 : c0 + chunk]
+        m = (qx >= x_lo - 1.0e-11) & (qx <= x_hi + 1.0e-11) & (qy >= y_lo - 1.0e-11) & (qy <= y_hi + 1.0e-11)
+        rows, cols = np.nonzero(m)
+        if rows.size == 0:
+            continue
+        rx = px[c0 + rows]
+        ry = py[c0 + rows]
+        s0 = (v1x[cols] - v0x[cols]) * (ry - v0y[cols]) - (v1y[cols] - v0y[cols]) * (rx - v0x[cols])
+        s1 = (v2x[cols] - v1x[cols]) * (ry - v1y[cols]) - (v2y[cols] - v1y[cols]) * (rx - v1x[cols])
+        s2 = (v0x[cols] - v2x[cols]) * (ry - v2y[cols]) - (v0y[cols] - v2y[cols]) * (rx - v2x[cols])
+        sg = sgn[cols]
+        tl = tol[cols]
+        inside = (s0 * sg >= tl) & (s1 * sg >= tl) & (s2 * sg >= tl)
+        rows, cols, rx, ry = rows[inside], cols[inside], rx[inside], ry[inside]
+        if rows.size == 0:
+            continue
+        z_vals = gx[cols] * rx + gy[cols] * ry + gz[cols]
+        zr = qz[rows]
+        if want_below:
+            keep = z_vals < zr - 1.0e-11
+            best = np.full(qz.size, -np.inf)
+            np.maximum.at(best, rows[keep], z_vals[keep])
+        else:
+            keep = z_vals > zr + 1.0e-11
+            best = np.full(qz.size, np.inf)
+            np.minimum.at(best, rows[keep], z_vals[keep])
+        hit = np.zeros(qz.size, dtype=bool)
+        hit[rows[keep]] = True
+        out[c0 : c0 + qz.size][hit] = best[hit]
+    return out
+
+
+def _resolve_sliding_probes(
+    deferred: list[tuple[Any, ...]],
+    wt_m: bool,
+    wt_g: bool,
+    m_data: dict[str, Any],
+    g_data: dict[str, Any],
+    m_back_all: np.ndarray,
+    g_front_all: np.ndarray,
+    reach: float,
+) -> list[float]:
+    """Evaluate the deferred heuristic event probes of `_analyze_continuous_sliding_events_cpu` in batches."""
+    pcx = np.array([d[0] for d in deferred], dtype=np.float64)
+    pcy = np.array([d[1] for d in deferred], dtype=np.float64)
+    zac = np.array([d[2] for d in deferred], dtype=np.float64)
+    zbc = np.array([d[3] for d in deferred], dtype=np.float64)
+    a_back = _eval_axial_neighbor_z_batch(pcx, pcy, zac, True, m_data, m_back_all) if wt_m else zac
+    d_front = _eval_axial_neighbor_z_batch(pcx, pcy, zbc, False, g_data, g_front_all) if wt_g else zbc
+    owner = [i for i, d in enumerate(deferred) for _ in d[4]]
+    vin = [v for d in deferred for v in d[4]]
+    vx = np.array([v[0] for v in vin], dtype=np.float64)
+    vy = np.array([v[1] for v in vin], dtype=np.float64)
+    vza = np.array([v[2] for v in vin], dtype=np.float64)
+    ab = _eval_axial_neighbor_z_batch(vx, vy, vza, True, m_data, m_back_all) if wt_m else vza
+    per_owner: list[list[float]] = [[] for _ in deferred]
+    for o, v, abv in zip(owner, vin, ab.tolist()):
+        per_owner[o].append(v[3] - abv)
+    probes: list[float] = []
+    for i, rec in enumerate(deferred):
+        px_c, py_c, za_c, zb_c, _v, act_lo, act_hi, b_front_hi, za_min, a_back_lo, t_fb_min, t_fb_max = rec
+        a_back_c = float(a_back[i])
+        d_front_c = float(d_front[i])
+        t_bb_min = zb_c - a_back_c
+        t_bb_max = zb_c - a_back_c
+        for t_bb_v in per_owner[i]:
+            if t_bb_v < t_bb_min:
+                t_bb_min = t_bb_v
+            if t_bb_v > t_bb_max:
+                t_bb_max = t_bb_v
+        t_lo_c = max(0.0, zb_c - za_c)
+        t_hi_c = min(reach, d_front_c - a_back_c)
+        cands = [
+            0.5 * (t_lo_c + t_hi_c) if t_hi_c > t_lo_c else 0.5 * (act_lo + act_hi),
+            0.5 * (act_lo + act_hi),
+            zb_c - a_back_c,
+            d_front_c - za_c,
+            b_front_hi - za_c,
+            b_front_hi - za_min,
+            zb_c - a_back_lo,
+            t_bb_min,
+            t_bb_max,
+            t_fb_min,
+            t_fb_max,
+        ]
+        for tc in cands:
+            if 0.0 <= tc <= reach:
+                probes.append(float(tc))
+    return probes
 
 
 def _find_2d_overlapping_tri_pairs(
@@ -3507,6 +3588,7 @@ def _analyze_continuous_sliding_events_cpu(
         mgx, mgy, mgz = m_data["gx"], m_data["gy"], m_data["gz"]
         ggx, ggy, ggz = g_data["gx"], g_data["gy"], g_data["gz"]
 
+        deferred: list[tuple[Any, ...]] = []
         for loc_a, loc_b in zip(pair_a_list, pair_b_list):
             ia = int(a_ids[loc_a])
             ib = int(b_ids[loc_b])
@@ -3619,41 +3701,26 @@ def _analyze_continuous_sliding_events_cpu(
 
                 # Heuristic exact event probes (centroid/vertex crossings + opposing-extent coincidences);
                 # continuous soundness is guaranteed independently by the conservative active_ivs + B&B certifier.
-                a_back_c = _eval_axial_neighbor_z(px_c, py_c, za_c, True, m_data, m_back_all) if wt_m else za_c
-                d_front_c = _eval_axial_neighbor_z(px_c, py_c, zb_c, False, g_data, g_front_all) if wt_g else zb_c
-                t_bb_min = zb_c - a_back_c
-                t_bb_max = zb_c - a_back_c
+                verts_in = []
                 for vx, vy in poly_le:
                     vx_in = vx + 1.0e-7 * (px_le - vx)
                     vy_in = vy + 1.0e-7 * (py_le - vy)
                     za_in = float(mgx[ia]) * vx_in + float(mgy[ia]) * vy_in + float(mgz[ia])
                     zb_v = float(ggx[ib]) * vx + float(ggy[ib]) * vy + float(ggz[ib])
-                    ab_v = _eval_axial_neighbor_z(vx_in, vy_in, za_in, True, m_data, m_back_all) if wt_m else za_in
-                    t_bb_v = zb_v - ab_v
-                    if t_bb_v < t_bb_min:
-                        t_bb_min = t_bb_v
-                    if t_bb_v > t_bb_max:
-                        t_bb_max = t_bb_v
-                t_lo_c = max(0.0, zb_c - za_c)
-                t_hi_c = min(reach, d_front_c - a_back_c)
-                cands = [
-                    0.5 * (t_lo_c + t_hi_c) if t_hi_c > t_lo_c else 0.5 * (act_lo + act_hi),
-                    0.5 * (act_lo + act_hi),
-                    zb_c - a_back_c,
-                    d_front_c - za_c,
-                    b_front_hi - za_c,
-                    b_front_hi - za_min,
-                    zb_c - a_back_lo,
-                    t_bb_min,
-                    t_bb_max,
-                    t_fb_min,
-                    t_fb_max,
-                ]
-                for tc in cands:
-                    if 0.0 <= tc <= reach:
-                        raw_probes.append(float(tc))
+                    verts_in.append((vx_in, vy_in, za_in, zb_v))
+                deferred.append(
+                    (
+                        px_c, py_c, za_c, zb_c, verts_in,
+                        act_lo, act_hi, b_front_hi, za_min, a_back_lo, t_fb_min, t_fb_max,
+                    )
+                )
             elif (not both_wt_pair) and (0.0 <= zb_c - za_c <= reach):
                 raw_probes.append(float(zb_c - za_c))
+
+        if deferred:
+            raw_probes.extend(
+                _resolve_sliding_probes(deferred, wt_m, wt_g, m_data, g_data, m_back_all, g_front_all, reach)
+            )
 
         # 2) (m_back, g_front) pairs: -V'(t) Lipschitz terms + union into active intervals
         if both_wt_pair and m_back_all.size > 0 and g_front_all.size > 0:
