@@ -65,7 +65,7 @@ runout wall nozzle.stl --min-wall 1.2 --samples 1000000 --json
 | Command | Purpose |
 |---|---|
 | `doctor` | Probe CUDA/CPU backends and run the FP64 self-test |
-| `info` | Triangle counts, watertightness, volume, and AABB per part |
+| `info` | Triangle counts, watertightness + edge diagnostics, volume, and AABB per part |
 | `check` | All-pairs static clearance, interference, `--max-dist`, `--all-witnesses`, clash STL export |
 | `pair` | Single-pair exact distance, penetration, and witness points |
 | `swept` | Continuous zero-tunneling linear withdrawal proof for one part |
@@ -140,7 +140,7 @@ On the exact same GPU, `runout.mujoco` is **`2.00×` faster** than hardened `d=8
 ## Notes & Limitations
 
 - Separation distance, flush contact, and continuous swept checks are FP64-exact on the input triangle mesh; interior penetration depth uses vertex/centroid sampling plus transverse edge-crossing confirmation.
-- Exact `overlap_mm3` requires watertight meshes + `runout[boolean]`. On open/non-watertight meshes, `overlap_mm3` is `nan` (`null` in JSON) and interference fails closed via generalized winding-number containment and edge crossings.
+- Exact `overlap_mm3` and continuous sliding certification require watertight manifold meshes + `runout[boolean]`. On open or non-manifold meshes, `overlap_mm3` is `nan` (`null` in JSON), interference fails closed via generalized winding-number containment and edge crossings, and sliding checks are slower (and sampled rather than continuously certified). Overlapping CAD bodies welded along shared edges show up as non-manifold edges (`WT` = `no`) in `runout info`; separate overlapping closed shells stay watertight (`Cmp` > 1) and can still confuse parity/booleans, so fuse overlapping bodies into a single manifold solid before export.
 - `.step`/`.stp` inputs carry bounded tessellation chord deflection controlled by `--precision` (CLI) or `linear_deflection_mm` / `angular_deflection_rad` (Python).
 - Rigid-body geometry and kinematics only — structural stress, thermal deformation, and compliant parts belong in FEA.
 

@@ -1813,7 +1813,10 @@ def _run_sequence_check(
             for st in res.per_step
         ],
     }
+    n_sampled_notes = sum(1 for st in res.per_step if st.passed and st.note)
     summary = f"{n_passed}/{n_steps} steps passed, min_gap={_fmt_float(res.min_gap_mm)} mm"
+    if n_sampled_notes > 0:
+        summary += f" ({n_sampled_notes} sampled-only)"
     return bool(res.passed), payload, summary
 
 
@@ -2081,6 +2084,7 @@ def _cmd_info(args: argparse.Namespace, out: TextIO) -> int:
         nv = int(part.verts_mm.shape[0])
         nt = int(part.tris.shape[0])
         wt = bool(part.watertight)
+        ed = part.edge_diagnostics
         nc = int(part.n_components)
         vol = float(part.volume_mm3)
         tot_v += nv
@@ -2098,6 +2102,9 @@ def _cmd_info(args: argparse.Namespace, out: TextIO) -> int:
                 "n_vertices": nv,
                 "n_triangles": nt,
                 "watertight": wt,
+                "open_edges": int(ed["open_edges"]),
+                "nonmanifold_edges": int(ed["nonmanifold_edges"]),
+                "flipped_edges": int(ed["flipped_edges"]),
                 "n_components": nc,
                 "volume_mm3": _json_float(vol),
                 "signed_volume_mm3": _json_float(part.signed_volume_mm3),
@@ -2159,6 +2166,26 @@ def _cmd_info(args: argparse.Namespace, out: TextIO) -> int:
                     f"{ext[0]:.3f} x {ext[1]:.3f} x {ext[2]:.3f}",
                     out,
                 )
+            non_wt_rows = [r for r in parts_rows if not r["watertight"]]
+            if non_wt_rows:
+                _emit_line("", out)
+                _emit_line("Non-watertight edge diagnostics:", out)
+                for r in non_wt_rows:
+                    o_e = int(r["open_edges"])
+                    nm_e = int(r["nonmanifold_edges"])
+                    fl_e = int(r["flipped_edges"])
+                    hints: list[str] = []
+                    if nm_e > 0:
+                        hints.append("possible unfused overlapping bodies")
+                    if o_e > 0:
+                        hints.append("open boundary / missing faces")
+                    if fl_e > 0:
+                        hints.append("inconsistent winding or duplicate faces")
+                    hint_s = f" ({'; '.join(hints)})" if hints else ""
+                    _emit_line(
+                        f"  {r['name']}: open={o_e:,}, non-manifold={nm_e:,}, flipped={fl_e:,}{hint_s}",
+                        out,
+                    )
     return 0
 
 
@@ -2655,6 +2682,12 @@ def _cmd_sequence(args: argparse.Namespace, out: TextIO) -> int:
                     f"{(s['blocked_by'] or 'none'):<16}  {_fmt_float(s['failure_t_mm'])}",
                     out,
                 )
+            noted_steps = [s for s in steps_out if s["passed"] and s.get("note")]
+            if noted_steps:
+                _emit_line("", out)
+                _emit_line("Notes:", out)
+                for s in noted_steps:
+                    _emit_line(f"  step {s['step_id'] or s['step']}: {s['note']}", out)
     return 0 if passed else 1
 
 

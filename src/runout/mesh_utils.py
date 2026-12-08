@@ -418,6 +418,59 @@ def _mesh_metrics_fp64(
     return signed_vol, surf_area, tri_normals, tri_areas, watertight
 
 
+def mesh_edge_diagnostics(n_verts: int, tris: np.ndarray) -> dict[str, int]:
+    """Return exact undirected edge manifold/winding diagnostics for triangle mesh ``tris``.
+
+    Returns a dict with integer counts:
+    - ``open_edges``: undirected edges incident to exactly 1 triangle (boundary / holes).
+    - ``nonmanifold_edges``: undirected edges incident to 3+ triangles (e.g., 4-way edges
+      from unfused overlapping solids).
+    - ``flipped_edges``: undirected edges incident to exactly 2 triangles sharing the same
+      half-edge orientation (inconsistent triangle winding).
+    """
+    t = np.asarray(tris)
+    n_t = int(t.shape[0]) if t.ndim == 2 else 0
+    if int(n_verts) <= 0 or n_t == 0:
+        return {"open_edges": 0, "nonmanifold_edges": 0, "flipped_edges": 0}
+
+    eu = np.empty(3 * n_t, dtype=np.uint64)
+    ev = np.empty(3 * n_t, dtype=np.uint64)
+    t0, t1, t2 = t[:, 0], t[:, 1], t[:, 2]
+    eu[:n_t] = t0
+    eu[n_t : 2 * n_t] = t1
+    eu[2 * n_t :] = t2
+    ev[:n_t] = t1
+    ev[n_t : 2 * n_t] = t2
+    ev[2 * n_t :] = t0
+    fwd = eu < ev
+    lo = np.where(fwd, eu, ev)
+    hi = np.where(fwd, ev, eu)
+    # Bit 0 stores half-edge direction (lo -> hi iff 1); bits 1..63 store undirected edge (lo, hi).
+    keys = (lo << np.uint64(33)) | (hi << np.uint64(1)) | fwd.astype(np.uint64)
+    del eu, ev, fwd, lo, hi
+    keys.sort(kind="quicksort")
+
+    undir = keys >> np.uint64(1)
+    diff = np.empty(undir.size, dtype=bool)
+    diff[0] = True
+    diff[1:] = undir[1:] != undir[:-1]
+    starts = np.flatnonzero(diff)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = undir.size
+    counts = ends - starts
+
+    open_edges = int(np.count_nonzero(counts == 1))
+    nonmanifold_edges = int(np.count_nonzero(counts > 2))
+    s2 = starts[counts == 2]
+    flipped_edges = int(np.count_nonzero(keys[s2] == keys[s2 + 1])) if s2.size > 0 else 0
+    return {
+        "open_edges": open_edges,
+        "nonmanifold_edges": nonmanifold_edges,
+        "flipped_edges": flipped_edges,
+    }
+
+
 _SHELL_PARITY_DIRS = (
     np.array([0.97864193, 0.11318034, 0.17182818], dtype=np.float64),
     np.array([-0.41318034, 0.70824829, -0.57182818], dtype=np.float64),

@@ -2164,30 +2164,171 @@ def _build_warp_kernels_locked() -> dict[str, Any]:
         if best_d2 < ub_cand * ub_cand:
             wp.atomic_min(out_min_d, 0, wp.sqrt(wp.max(zero, best_d2)))
 
-    @wp.kernel
-    def _batched_sliding_screen_kernel(
+    @wp.kernel(enable_backward=False)
+    def _batched_sliding_pen_pts_kernel(
+        pts_src: wp.array(dtype=wp.vec3d),
+        n_pts_src: wp.int32,
+        outward: wp.vec3d,
+        offsets_t: wp.array(dtype=wp.float64),
+        sign_dir: wp.float64,
+        mesh_dst_cubql_id: wp.uint64,
+        mesh_dst_wn_id: wp.uint64,
+        verts_dst: wp.array(dtype=wp.vec3d),
+        tris_dst: wp.array(dtype=wp.vec3i),
+        origin_dst: wp.vec3d,
+        dst_lo: wp.vec3d,
+        dst_hi: wp.vec3d,
+        dst_lof: wp.vec3f,
+        dst_hif: wp.vec3f,
+        safe_eps_dst: wp.float64,
+        max_dist_f32: wp.float32,
+        dst_pen_mode: wp.int32,
+        wn_grid: wp.array(dtype=wp.float32),
+        wn_res: wp.int32,
+        wn_inv_dx: wp.vec3f,
+        wn_pad_s: wp.float32,
+        out_max_pen: wp.array(dtype=wp.float64),  # [K]
+    ) -> None:
+        """Screen K sliding positions over deduplicated BVH vertices + centroids for penetration depth."""
+        gid = wp.tid()
+        k = gid // n_pts_src
+        pid = gid - k * n_pts_src
+        delta = outward * (sign_dir * offsets_t[k])
+        p = pts_src[pid] + delta
+
+        box_eps = wp.float64(1.0e-7)
+        if (
+            p[0] <= dst_lo[0] + box_eps
+            or p[0] >= dst_hi[0] - box_eps
+            or p[1] <= dst_lo[1] + box_eps
+            or p[1] >= dst_hi[1] - box_eps
+            or p[2] <= dst_lo[2] + box_eps
+            or p[2] >= dst_hi[2] - box_eps
+        ):
+            return
+
+        surf_tol = wp.max(wp.float64(2.0) * safe_eps_dst, wp.float64(1.0e-5))
+        rel = p - origin_dst
+        pf = wp.vec3f(wp.float32(rel[0]), wp.float32(rel[1]), wp.float32(rel[2]))
+
+        if dst_pen_mode == wp.int32(3):
+            # F2: 1-load conservative Biot-Savart 48^3 harmonic winding-number voxel oracle
+            if (
+                wn_res > wp.int32(0)
+                and wn_pad_s > wp.float32(0.0)
+                and pf[0] >= dst_lof[0]
+                and pf[0] <= dst_hif[0]
+                and pf[1] >= dst_lof[1]
+                and pf[1] <= dst_hif[1]
+                and pf[2] >= dst_lof[2]
+                and pf[2] <= dst_hif[2]
+            ):
+                rm1 = wn_res - wp.int32(1)
+                ix = wp.clamp(wp.int32(wp.floor((pf[0] - dst_lof[0]) * wn_inv_dx[0])), wp.int32(0), rm1)
+                iy = wp.clamp(wp.int32(wp.floor((pf[1] - dst_lof[1]) * wn_inv_dx[1])), wp.int32(0), rm1)
+                iz = wp.clamp(wp.int32(wp.floor((pf[2] - dst_lof[2]) * wn_inv_dx[2])), wp.int32(0), rm1)
+                gv = wn_grid[(iz * wn_res + iy) * wn_res + ix]
+                if gv > wp.float32(0.0):
+                    return
+                if gv < wp.float32(0.0):
+                    d_ub_v = wp.float64(-gv)
+                    if d_ub_v + safe_eps_dst <= surf_tol or d_ub_v + safe_eps_dst <= out_max_pen[k]:
+                        return
+                    r_v = wp.min(
+                        max_dist_f32,
+                        wp.float32(d_ub_v) + wp.float32(safe_eps_dst) + wp.float32(1.0e-3),
+                    )
+                    pq_v = wp.mesh_query_point_no_sign(mesh_dst_cubql_id, pf, r_v)
+                    if pq_v.result:
+                        tb_v = tris_dst[pq_v.face]
+                        d2_v = _point_tri_dist_sq_f64(
+                            p, verts_dst[tb_v[0]], verts_dst[tb_v[1]], verts_dst[tb_v[2]]
+                        )
+                        d_v = wp.sqrt(wp.max(wp.float64(0.0), d2_v))
+                        if d_v > surf_tol and d_v > out_max_pen[k]:
+                            wp.atomic_max(out_max_pen, k, d_v)
+                    return
+
+            # F4: Distance-first closest-point query without sign; skip winding unless d > max(surf_tol, out_max_pen[k])
+            pq = wp.mesh_query_point_no_sign(mesh_dst_cubql_id, pf, max_dist_f32)
+            if not pq.result:
+                return
+            tb = tris_dst[pq.face]
+            d2 = _point_tri_dist_sq_f64(
+                p, verts_dst[tb[0]], verts_dst[tb[1]], verts_dst[tb[2]]
+            )
+            d = wp.sqrt(wp.max(wp.float64(0.0), d2))
+            if d <= surf_tol or d <= out_max_pen[k]:
+                return
+            r_tight = wp.min(
+                max_dist_f32,
+                wp.float32(d) * wp.float32(1.05) + wp.float32(safe_eps_dst) + wp.float32(1.0e-3),
+            )
+            wq = wp.mesh_query_point_sign_winding_number(
+                mesh_dst_wn_id, pf, r_tight, wp.float32(2.0), wp.float32(0.5)
+            )
+            is_in = wp.int32(1) if (wq.result and wq.sign < wp.float32(0.0)) else wp.int32(0)
+            if is_in == wp.int32(0):
+                wq_neg = wp.mesh_query_point_sign_winding_number(
+                    mesh_dst_wn_id, pf, r_tight, wp.float32(2.0), wp.float32(-0.5001)
+                )
+                if wq_neg.result and wq_neg.sign > wp.float32(0.0):
+                    is_in = wp.int32(1)
+            if is_in != wp.int32(0):
+                wp.atomic_max(out_max_pen, k, d)
+            return
+
+        # Watertight modes (1 = outward solid, 2 = inverted solid):
+        # Distance-first closest-point check avoids 3 raycasts for flush/shallow points.
+        pq0 = wp.mesh_query_point_no_sign(mesh_dst_cubql_id, pf, max_dist_f32)
+        if not pq0.result:
+            return
+        tb = tris_dst[pq0.face]
+        d2 = _point_tri_dist_sq_f64(
+            p, verts_dst[tb[0]], verts_dst[tb[1]], verts_dst[tb[2]]
+        )
+        d = wp.sqrt(wp.max(wp.float64(0.0), d2))
+        if d <= surf_tol or d <= out_max_pen[k]:
+            return
+        r_tight = wp.min(
+            max_dist_f32,
+            wp.float32(d) * wp.float32(1.05) + wp.float32(safe_eps_dst) + wp.float32(1.0e-3),
+        )
+        pq = wp.mesh_query_point_sign_parity(
+            mesh_dst_cubql_id, pf, r_tight, wp.int32(3), wp.float32(1.0e-3)
+        )
+        if pq.result and pq.sign < wp.float32(0.0):
+            if dst_pen_mode == wp.int32(2):
+                wp.atomic_max(out_max_pen, k, d)
+            elif d > out_max_pen[k]:
+                wq = wp.mesh_query_point_sign_winding_number(
+                    mesh_dst_wn_id, pf, r_tight, wp.float32(2.0), wp.float32(0.5)
+                )
+                if wq.result and wq.sign < wp.float32(0.0):
+                    wp.atomic_max(out_max_pen, k, d)
+
+    @wp.kernel(enable_backward=False)
+    def _batched_sliding_cross_tris_kernel(
         verts_src: wp.array(dtype=wp.vec3d),
         tris_src: wp.array(dtype=wp.vec3i),
         n_tris_src: wp.int32,
         outward: wp.vec3d,
         offsets_t: wp.array(dtype=wp.float64),
         sign_dir: wp.float64,
-        mesh_dst_id: wp.uint64,
+        mesh_dst_cubql_id: wp.uint64,
         verts_dst: wp.array(dtype=wp.vec3d),
         tris_dst: wp.array(dtype=wp.vec3i),
         origin_dst: wp.vec3d,
         dst_lo: wp.vec3d,
         dst_hi: wp.vec3d,
         safe_eps_dst: wp.float64,
-        max_dist_f32: wp.float32,
-        check_tri_cross: wp.int32,
-        dst_pen_mode: wp.int32,
-        out_max_pen: wp.array(dtype=wp.float64),  # [K]
         out_has_cross: wp.array(dtype=wp.int32),  # [K]
     ) -> None:
-        """Screen K sliding positions in ONE launch for penetration depth and triangle crossings."""
+        """Screen K sliding positions in ONE launch for strict triangle-triangle crossings."""
         gid = wp.tid()
         k = gid // n_tris_src
+        if out_has_cross[k] != wp.int32(0):
+            return
         tid = gid - k * n_tris_src
         delta = outward * (sign_dir * offsets_t[k])
 
@@ -2208,99 +2349,30 @@ def _build_warp_kernels_locked() -> dict[str, Any]:
         if _aabb_gap_sq_f64(lo_a, hi_a, dst_lo, dst_hi) > wp.float64(1.0e-12):
             return
 
-        if dst_pen_mode != wp.int32(0):
-            inv3 = wp.float64(1.0) / wp.float64(3.0)
-            ca = (a0 + a1 + a2) * inv3
-            best_pen = wp.float64(0.0)
-            box_eps = wp.float64(1.0e-7)
-            surf_tol = wp.max(wp.float64(2.0) * safe_eps_dst, wp.float64(1.0e-5))
-            for m in range(4):
-                p = a0
-                if m == 1:
-                    p = a1
-                elif m == 2:
-                    p = a2
-                elif m == 3:
-                    p = ca
-                if (
-                    p[0] <= dst_lo[0] + box_eps
-                    or p[0] >= dst_hi[0] - box_eps
-                    or p[1] <= dst_lo[1] + box_eps
-                    or p[1] >= dst_hi[1] - box_eps
-                    or p[2] <= dst_lo[2] + box_eps
-                    or p[2] >= dst_hi[2] - box_eps
-                ):
-                    continue
-                rel = p - origin_dst
-                pf = wp.vec3f(wp.float32(rel[0]), wp.float32(rel[1]), wp.float32(rel[2]))
-                if dst_pen_mode == wp.int32(3):
-                    wq = wp.mesh_query_point_sign_winding_number(
-                        mesh_dst_id, pf, max_dist_f32, wp.float32(2.0), wp.float32(0.5)
-                    )
-                    if wq.result:
-                        tb = tris_dst[wq.face]
-                        d2 = _point_tri_dist_sq_f64(
-                            p, verts_dst[tb[0]], verts_dst[tb[1]], verts_dst[tb[2]]
-                        )
-                        d = wp.sqrt(wp.max(wp.float64(0.0), d2))
-                        if d > surf_tol and d > best_pen:
-                            is_in = wp.int32(1) if wq.sign < wp.float32(0.0) else wp.int32(0)
-                            if is_in == wp.int32(0):
-                                wq_neg = wp.mesh_query_point_sign_winding_number(
-                                    mesh_dst_id, pf, max_dist_f32, wp.float32(2.0), wp.float32(-0.5001)
-                                )
-                                if wq_neg.result and wq_neg.sign > wp.float32(0.0):
-                                    is_in = wp.int32(1)
-                            if is_in != wp.int32(0):
-                                best_pen = d
-                    continue
-                pq = wp.mesh_query_point_sign_parity(
-                    mesh_dst_id, pf, max_dist_f32, wp.int32(3), wp.float32(1.0e-3)
-                )
-                if pq.result and pq.sign < wp.float32(0.0):
-                    tb = tris_dst[pq.face]
-                    d2 = _point_tri_dist_sq_f64(
-                        p, verts_dst[tb[0]], verts_dst[tb[1]], verts_dst[tb[2]]
-                    )
-                    d = wp.sqrt(wp.max(wp.float64(0.0), d2))
-                    if d > surf_tol:
-                        if dst_pen_mode == wp.int32(2):
-                            if d > best_pen:
-                                best_pen = d
-                        else:
-                            wq = wp.mesh_query_point_sign_winding_number(
-                                mesh_dst_id, pf, max_dist_f32, wp.float32(2.0), wp.float32(0.5)
-                            )
-                            if wq.result and wq.sign < wp.float32(0.0) and d > best_pen:
-                                best_pen = d
-            if best_pen > wp.float64(0.0):
-                wp.atomic_max(out_max_pen, k, best_pen)
-
-        if check_tri_cross != wp.int32(0) and out_has_cross[k] == wp.int32(0):
-            plane_tol = wp.float64(1.0e-5)
-            pad = safe_eps_dst + wp.float64(1.0e-4)
-            q_lo_d = lo_a - origin_dst - wp.vec3d(pad, pad, pad)
-            q_hi_d = hi_a - origin_dst + wp.vec3d(pad, pad, pad)
-            q_lo = wp.vec3f(wp.float32(q_lo_d[0]), wp.float32(q_lo_d[1]), wp.float32(q_lo_d[2]))
-            q_hi = wp.vec3f(wp.float32(q_hi_d[0]), wp.float32(q_hi_d[1]), wp.float32(q_hi_d[2]))
-            q = wp.mesh_query_aabb(mesh_dst_id, q_lo, q_hi)
-            tb_idx = wp.int32(0)
-            while wp.mesh_query_aabb_next(q, tb_idx):
-                tb = tris_dst[tb_idx]
-                b0 = verts_dst[tb[0]]
-                b1 = verts_dst[tb[1]]
-                b2 = verts_dst[tb[2]]
-                if (
-                    _seg_strictly_pierces_tri_f64(a0, a1, b0, b1, b2, plane_tol) == wp.int32(2)
-                    or _seg_strictly_pierces_tri_f64(a1, a2, b0, b1, b2, plane_tol) == wp.int32(2)
-                    or _seg_strictly_pierces_tri_f64(a2, a0, b0, b1, b2, plane_tol) == wp.int32(2)
-                    or _seg_strictly_pierces_tri_f64(b0, b1, a0, a1, a2, plane_tol) == wp.int32(2)
-                    or _seg_strictly_pierces_tri_f64(b1, b2, a0, a1, a2, plane_tol) == wp.int32(2)
-                    or _seg_strictly_pierces_tri_f64(b2, b0, a0, a1, a2, plane_tol) == wp.int32(2)
-                    or _tri_tri_strict_cross_f64(a0, a1, a2, b0, b1, b2, plane_tol) != wp.int32(0)
-                ):
-                    wp.atomic_max(out_has_cross, k, wp.int32(1))
-                    break
+        plane_tol = wp.float64(1.0e-5)
+        pad = safe_eps_dst + wp.float64(1.0e-4)
+        q_lo_d = lo_a - origin_dst - wp.vec3d(pad, pad, pad)
+        q_hi_d = hi_a - origin_dst + wp.vec3d(pad, pad, pad)
+        q_lo = wp.vec3f(wp.float32(q_lo_d[0]), wp.float32(q_lo_d[1]), wp.float32(q_lo_d[2]))
+        q_hi = wp.vec3f(wp.float32(q_hi_d[0]), wp.float32(q_hi_d[1]), wp.float32(q_hi_d[2]))
+        q = wp.mesh_query_aabb(mesh_dst_cubql_id, q_lo, q_hi)
+        tb_idx = wp.int32(0)
+        while wp.mesh_query_aabb_next(q, tb_idx):
+            tb = tris_dst[tb_idx]
+            b0 = verts_dst[tb[0]]
+            b1 = verts_dst[tb[1]]
+            b2 = verts_dst[tb[2]]
+            if (
+                _seg_strictly_pierces_tri_f64(a0, a1, b0, b1, b2, plane_tol) == wp.int32(2)
+                or _seg_strictly_pierces_tri_f64(a1, a2, b0, b1, b2, plane_tol) == wp.int32(2)
+                or _seg_strictly_pierces_tri_f64(a2, a0, b0, b1, b2, plane_tol) == wp.int32(2)
+                or _seg_strictly_pierces_tri_f64(b0, b1, a0, a1, a2, plane_tol) == wp.int32(2)
+                or _seg_strictly_pierces_tri_f64(b1, b2, a0, a1, a2, plane_tol) == wp.int32(2)
+                or _seg_strictly_pierces_tri_f64(b2, b0, a0, a1, a2, plane_tol) == wp.int32(2)
+                or _tri_tri_strict_cross_f64(a0, a1, a2, b0, b1, b2, plane_tol) != wp.int32(0)
+            ):
+                wp.atomic_max(out_has_cross, k, wp.int32(1))
+                break
 
     @wp.kernel
     def _wall_thickness_raycast_kernel(
@@ -10196,7 +10268,8 @@ def _build_warp_kernels_locked() -> dict[str, Any]:
         "strict_interior_crossing": _strict_interior_crossing_kernel,
         "swept_prism_f32_screen": _swept_prism_f32_screen_kernel,
         "swept_prism_f64_refine": _swept_prism_f64_refine_kernel,
-        "batched_sliding_screen": _batched_sliding_screen_kernel,
+        "batched_sliding_pen_pts": _batched_sliding_pen_pts_kernel,
+        "batched_sliding_cross_tris": _batched_sliding_cross_tris_kernel,
         "wall_thickness_raycast": _wall_thickness_raycast_kernel,
         "wall_thickness_fused": _wall_thickness_fused_kernel,
         "wall_thickness_single_endpoints": _wall_thickness_single_ray_endpoints_kernel,
