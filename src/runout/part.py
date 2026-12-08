@@ -36,6 +36,7 @@ from .mesh_utils import (
     _lazy_extract_step,
     _mesh_metrics_fp64,
     _subdivide_large_triangles_fp64,
+    mesh_edge_diagnostics,
 )
 from .runtime import _ensure_warp_module_loaded, resolve_device
 from .step_io import (
@@ -92,6 +93,8 @@ class GpuBvhPart:
         self._open_bdry_buckets_cache: Any = None
         self._open_wn_grid_cache: Any = None
         self._vert_max_edge_f32_cache: Any = None
+        self._bvh_pen_pts_f64_cache: Any = None
+        self._edge_diagnostics_cache: dict[str, int] | None = None
 
         self._manifold_centered: Any = None
         self._manifold_use_count: int = 0
@@ -820,8 +823,28 @@ class GpuBvhPart:
     @watertight.setter
     def watertight(self, val: bool) -> None:
         self._watertight_cache = bool(val)
+        self._edge_diagnostics_cache = None
         if not self._watertight_cache:
             self._upgrade_bvh_winding_number()
+
+    @property
+    def edge_diagnostics(self) -> dict[str, int]:
+        """Lazy undirected edge diagnostics (`open_edges`, `nonmanifold_edges`, `flipped_edges`).
+
+        Returns all zeros in O(1) for watertight parts; computes and caches exact counts
+        on demand when ``not self.watertight``.
+        """
+        if self.watertight:
+            return {"open_edges": 0, "nonmanifold_edges": 0, "flipped_edges": 0}
+        cached = self._edge_diagnostics_cache
+        if cached is not None:
+            return dict(cached)
+        with self._cache_lock:
+            cached = self._edge_diagnostics_cache
+            if cached is None:
+                cached = mesh_edge_diagnostics(int(self.verts_mm.shape[0]), self.tris)
+                self._edge_diagnostics_cache = cached
+            return dict(cached)
 
     def _ensure_components(self) -> None:
         if self._n_components_cache is not None and self._rep_verts_mm_cache is not None:
@@ -948,6 +971,37 @@ class GpuBvhPart:
     @_wp_pen_pts_f64.setter
     def _wp_pen_pts_f64(self, val: Any) -> None:
         self._wp_pen_pts_f64_cache = val
+
+    def _get_bvh_pen_pts_f64(self) -> Any:
+        """Lazily build and cache all BVH vertices + BVH triangle centroids (FP64, keyed by _geom_version)."""
+        if self.device == "numpy" or wp is None or self._wp_verts_f64 is None or self._wp_tris_i32 is None:
+            return None
+        n_v = int(self._wp_verts_f64.shape[0])
+        n_t = int(self.n_bvh_tris)
+        key = (int(getattr(self, "_geom_version", 0)), str(self.device), n_v, n_t)
+        cached = getattr(self, "_bvh_pen_pts_f64_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        with self._cache_lock:
+            cached = getattr(self, "_bvh_pen_pts_f64_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            if self.device.startswith("cuda"):
+                pts_wp = gpu_build_pen_pts(self._wp_verts_f64, self._wp_tris_i32, self.device)
+            else:
+                bv = self._bvh_verts_mm
+                bt = self._bvh_tris
+                nv_c = int(bv.shape[0])
+                nt_c = int(bt.shape[0])
+                out = np.empty((nv_c + nt_c, 3), dtype=np.float64)
+                out[:nv_c] = bv
+                if nt_c > 0:
+                    np.add(bv[bt[:, 0]], bv[bt[:, 1]], out=out[nv_c:])
+                    out[nv_c:] += bv[bt[:, 2]]
+                    out[nv_c:] *= (1.0 / 3.0)
+                pts_wp = wp.array(out, dtype=wp.vec3d, device=self.device)
+            self._bvh_pen_pts_f64_cache = (key, pts_wp)
+            return pts_wp
 
     def _make_wp_mesh(
         self,
@@ -1095,6 +1149,7 @@ class GpuBvhPart:
         self._manifold_use_count = 0
         self._open_bdry_buckets_cache = None
         self._open_wn_grid_cache = None
+        self._bvh_pen_pts_f64_cache = None
         self._wp_orig_mesh = None
         self._wp_orig_mesh_cubql = None
         self._wp_mesh_cubql = None
@@ -1251,6 +1306,8 @@ class GpuBvhPart:
         obj._k4_tri_clusters_cache = None
         obj._k4_pen_clusters_cache = None
         obj._vert_max_edge_f32_cache = None
+        obj._bvh_pen_pts_f64_cache = None
+        obj._edge_diagnostics_cache = base._edge_diagnostics_cache
 
         if obj.device != "numpy" and wp is not None and base._wp_verts_f64 is not None:
             if base._wp_points_f32 is not None:
@@ -1396,6 +1453,7 @@ class GpuBvhPart:
         self._manifold_use_count = 0
         self._open_bdry_buckets_cache = None
         self._open_wn_grid_cache = None
+        self._bvh_pen_pts_f64_cache = None
         self._swept_ub_f32 = None
         self._swept_lb_f32 = None
         self._wt_cache.clear()

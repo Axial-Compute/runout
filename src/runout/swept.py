@@ -14,6 +14,8 @@ import numpy as np
 
 from .cpu_bvh import _cpu_swept_interval_min_dist
 from .distance import (
+    _get_open_boundary_buckets_f32,
+    _get_open_wn_grid_f32,
     _is_chord_tangent_exempt,
     _pair_distance_gpu_impl,
     _part_pen_mode,
@@ -406,6 +408,11 @@ def _batched_positions_min_dist_gpu(
     return out
 
 
+_SLIDING_OPEN_WN_GRID_MIN_PT_POSES_CUDA: int = 32_768
+_SLIDING_OPEN_WN_GRID_MIN_PT_POSES_CPU: int = 1_000_000
+_SLIDING_MAX_LAUNCH_THREADS: int = 1 << 30
+
+
 def _batched_sliding_screen(
     moving_parts: list[GpuBvhPart],
     guide_part: GpuBvhPart,
@@ -488,7 +495,7 @@ def _batched_sliding_screen(
         guide_part._upgrade_bvh_winding_number()
     wt_m_list = [bool(m.watertight) for m in moving_parts]
     k = _get_warp_kernels()
-    _ensure_warp_module_loaded(k["batched_sliding_screen"], dev)
+    _ensure_warp_module_loaded(k["batched_sliding_pen_pts"], dev)
     t_wp = wp.array(np.ascontiguousarray(t_vals, dtype=np.float64), dtype=wp.float64, device=dev)
     pen_wp = wp.zeros(n_k, dtype=wp.float64, device=dev)
     cross_wp = wp.zeros(n_k, dtype=wp.int32, device=dev)
@@ -496,68 +503,207 @@ def _batched_sliding_screen(
     orig_g = wp.vec3d(float(guide_part.origin_mm[0]), float(guide_part.origin_mm[1]), float(guide_part.origin_mm[2]))
     g_lo = wp.vec3d(float(guide_part.aabb_min_mm[0]), float(guide_part.aabb_min_mm[1]), float(guide_part.aabb_min_mm[2]))
     g_hi = wp.vec3d(float(guide_part.aabb_max_mm[0]), float(guide_part.aabb_max_mm[1]), float(guide_part.aabb_max_mm[2]))
+    g_lo_rel = guide_part.aabb_min_mm - guide_part.origin_mm
+    g_hi_rel = guide_part.aabb_max_mm - guide_part.origin_mm
+    g_lof = wp.vec3f(float(g_lo_rel[0]), float(g_lo_rel[1]), float(g_lo_rel[2]))
+    g_hif = wp.vec3f(float(g_hi_rel[0]), float(g_hi_rel[1]), float(g_hi_rel[2]))
+    safe_g = 4.0 * guide_part.bvh_eps_mm + 1.0e-4
+    mesh_g_wn = guide_part._wp_mesh
+    mesh_g_cubql = (guide_part._ensure_bvh_cubql_mesh() if pm_g == 3 else guide_part._wp_mesh_cubql) or mesh_g_wn
+    pts_g_wp: Any = None
+    dummy_wn_grid: Any = None
+
+    def _get_dummy_wn_grid() -> Any:
+        nonlocal dummy_wn_grid
+        if dummy_wn_grid is None:
+            dummy_wn_grid = wp.zeros(1, dtype=wp.float32, device=dev)
+        return dummy_wn_grid
+
+    def _resolve_open_wn_oracle(
+        dst_part: GpuBvhPart,
+        mesh_cubql: Any,
+        mesh_wn: Any,
+        dst_lof: Any,
+        max_r: float,
+        n_pt_poses: int,
+    ) -> tuple[Any, int, Any, float]:
+        cached = getattr(dst_part, "_open_wn_grid_cache", None)
+        expected_key = (int(getattr(dst_part, "_geom_version", 0)), str(dst_part.device), int(dst_part.n_tris), 48)
+        has_valid_cached = cached is not None and cached.get("key") == expected_key
+        min_pt_poses = (
+            _SLIDING_OPEN_WN_GRID_MIN_PT_POSES_CUDA
+            if str(dev).startswith("cuda")
+            else _SLIDING_OPEN_WN_GRID_MIN_PT_POSES_CPU
+        )
+        if not has_valid_cached and n_pt_poses < min_pt_poses:
+            return _get_dummy_wn_grid(), 0, wp.vec3f(1.0, 1.0, 1.0), 0.0
+        bdry_lo, bdry_hi, bdry_len, n_bdry = _get_open_boundary_buckets_f32(dst_part)
+        max_r_grid = max(float(max_r), float(dst_part.diag_mm) + 1.0)
+        return _get_open_wn_grid_f32(
+            dst_part,
+            mesh_cubql,
+            mesh_wn,
+            bdry_lo,
+            bdry_hi,
+            bdry_len,
+            n_bdry,
+            dst_lof,
+            max_r_grid,
+            k,
+        )
+
+    def _iter_pose_slices(n_per_pose: int) -> list[tuple[int, Any, Any, Any]]:
+        if n_per_pose <= 0:
+            return []
+        max_thr = max(1, int(_SLIDING_MAX_LAUNCH_THREADS))
+        if n_k * n_per_pose <= max_thr:
+            return [(n_k, t_wp, pen_wp, cross_wp)]
+        k_step = max(1, max_thr // n_per_pose)
+        return [
+            (
+                min(n_k, k0 + k_step) - k0,
+                t_wp[k0 : min(n_k, k0 + k_step)],
+                pen_wp[k0 : min(n_k, k0 + k_step)],
+                cross_wp[k0 : min(n_k, k0 + k_step)],
+            )
+            for k0 in range(0, n_k, k_step)
+        ]
 
     for m, wt_m in zip(moving_parts, wt_m_list):
         pm_m = _part_pen_mode(m, wt_m)
         if pm_m == 3 and not bool(getattr(m._wp_mesh, "support_winding_number", False)):
             m._upgrade_bvh_winding_number()
         max_r = float(max(m.diag_mm, guide_part.diag_mm) + 1.0)
-        safe_g = 4.0 * guide_part.bvh_eps_mm + 1.0e-4
         safe_m = 4.0 * m.bvh_eps_mm + 1.0e-4
         orig_m = wp.vec3d(float(m.origin_mm[0]), float(m.origin_mm[1]), float(m.origin_mm[2]))
         m_lo = wp.vec3d(float(m.aabb_min_mm[0]), float(m.aabb_min_mm[1]), float(m.aabb_min_mm[2]))
         m_hi = wp.vec3d(float(m.aabb_max_mm[0]), float(m.aabb_max_mm[1]), float(m.aabb_max_mm[2]))
-        wp.launch(
-            k["batched_sliding_screen"],
-            dim=n_k * m.n_bvh_tris,
-            inputs=[
-                m._wp_verts_f64,
-                m._wp_tris_i32,
-                wp.int32(m.n_bvh_tris),
-                out_vec,
-                t_wp,
-                wp.float64(1.0),
-                guide_part._wp_mesh.id,
-                guide_part._wp_verts_f64,
-                guide_part._wp_tris_i32,
-                orig_g,
-                g_lo,
-                g_hi,
-                wp.float64(safe_g),
-                wp.float32(max_r),
-                wp.int32(1),
-                wp.int32(pm_g),
-                pen_wp,
-                cross_wp,
-            ],
-            device=dev,
-        )
+        m_lo_rel = m.aabb_min_mm - m.origin_mm
+        m_hi_rel = m.aabb_max_mm - m.origin_mm
+        m_lof = wp.vec3f(float(m_lo_rel[0]), float(m_lo_rel[1]), float(m_lo_rel[2]))
+        m_hif = wp.vec3f(float(m_hi_rel[0]), float(m_hi_rel[1]), float(m_hi_rel[2]))
+        mesh_m_wn = m._wp_mesh
+        mesh_m_cubql = (m._ensure_bvh_cubql_mesh() if pm_m == 3 else m._wp_mesh_cubql) or mesh_m_wn
+
+        # 1. Penetration depth: moving -> guide (F3 BVH vertices + centroids, F4 + F2)
+        if pm_g != 0:
+            pts_m_wp = m._get_bvh_pen_pts_f64()
+            n_pts_m = int(pts_m_wp.shape[0]) if pts_m_wp is not None else 0
+            if n_pts_m > 0:
+                if pm_g == 3:
+                    g_wn_grid, g_wn_res, g_wn_inv_dx, g_wn_pad_s = _resolve_open_wn_oracle(
+                        guide_part, mesh_g_cubql, mesh_g_wn, g_lof, max_r, n_k * n_pts_m
+                    )
+                else:
+                    g_wn_grid, g_wn_res, g_wn_inv_dx, g_wn_pad_s = (
+                        _get_dummy_wn_grid(),
+                        0,
+                        wp.vec3f(1.0, 1.0, 1.0),
+                        0.0,
+                    )
+                for n_kc, t_c, pen_c, _ in _iter_pose_slices(n_pts_m):
+                    wp.launch(
+                        k["batched_sliding_pen_pts"],
+                        dim=n_kc * n_pts_m,
+                        inputs=[
+                            pts_m_wp,
+                            wp.int32(n_pts_m),
+                            out_vec,
+                            t_c,
+                            wp.float64(1.0),
+                            mesh_g_cubql.id,
+                            mesh_g_wn.id,
+                            guide_part._wp_verts_f64,
+                            guide_part._wp_tris_i32,
+                            orig_g,
+                            g_lo,
+                            g_hi,
+                            g_lof,
+                            g_hif,
+                            wp.float64(safe_g),
+                            wp.float32(max_r),
+                            wp.int32(pm_g),
+                            g_wn_grid,
+                            wp.int32(g_wn_res),
+                            g_wn_inv_dx,
+                            wp.float32(g_wn_pad_s),
+                            pen_c,
+                        ],
+                        device=dev,
+                    )
+
+        # 2. Strict triangle crossings: moving -> guide ONLY (skipped in guide -> moving)
+        if m.n_bvh_tris > 0:
+            for n_kc, t_c, _, cross_c in _iter_pose_slices(int(m.n_bvh_tris)):
+                wp.launch(
+                    k["batched_sliding_cross_tris"],
+                    dim=n_kc * int(m.n_bvh_tris),
+                    inputs=[
+                        m._wp_verts_f64,
+                        m._wp_tris_i32,
+                        wp.int32(m.n_bvh_tris),
+                        out_vec,
+                        t_c,
+                        wp.float64(1.0),
+                        mesh_g_cubql.id,
+                        guide_part._wp_verts_f64,
+                        guide_part._wp_tris_i32,
+                        orig_g,
+                        g_lo,
+                        g_hi,
+                        wp.float64(safe_g),
+                        cross_c,
+                    ],
+                    device=dev,
+                )
+
+        # 3. Penetration depth: guide -> moving (F3 BVH vertices + centroids, F4 + F2)
         if pm_m != 0:
-            wp.launch(
-                k["batched_sliding_screen"],
-                dim=n_k * guide_part.n_bvh_tris,
-                inputs=[
-                    guide_part._wp_verts_f64,
-                    guide_part._wp_tris_i32,
-                    wp.int32(guide_part.n_bvh_tris),
-                    out_vec,
-                    t_wp,
-                    wp.float64(-1.0),
-                    m._wp_mesh.id,
-                    m._wp_verts_f64,
-                    m._wp_tris_i32,
-                    orig_m,
-                    m_lo,
-                    m_hi,
-                    wp.float64(safe_m),
-                    wp.float32(max_r),
-                    wp.int32(0),
-                    wp.int32(pm_m),
-                    pen_wp,
-                    cross_wp,
-                ],
-                device=dev,
-            )
+            if pts_g_wp is None:
+                pts_g_wp = guide_part._get_bvh_pen_pts_f64()
+            n_pts_g = int(pts_g_wp.shape[0]) if pts_g_wp is not None else 0
+            if n_pts_g > 0:
+                if pm_m == 3:
+                    m_wn_grid, m_wn_res, m_wn_inv_dx, m_wn_pad_s = _resolve_open_wn_oracle(
+                        m, mesh_m_cubql, mesh_m_wn, m_lof, max_r, n_k * n_pts_g
+                    )
+                else:
+                    m_wn_grid, m_wn_res, m_wn_inv_dx, m_wn_pad_s = (
+                        _get_dummy_wn_grid(),
+                        0,
+                        wp.vec3f(1.0, 1.0, 1.0),
+                        0.0,
+                    )
+                for n_kc, t_c, pen_c, _ in _iter_pose_slices(n_pts_g):
+                    wp.launch(
+                        k["batched_sliding_pen_pts"],
+                        dim=n_kc * n_pts_g,
+                        inputs=[
+                            pts_g_wp,
+                            wp.int32(n_pts_g),
+                            out_vec,
+                            t_c,
+                            wp.float64(-1.0),
+                            mesh_m_cubql.id,
+                            mesh_m_wn.id,
+                            m._wp_verts_f64,
+                            m._wp_tris_i32,
+                            orig_m,
+                            m_lo,
+                            m_hi,
+                            m_lof,
+                            m_hif,
+                            wp.float64(safe_m),
+                            wp.float32(max_r),
+                            wp.int32(pm_m),
+                            m_wn_grid,
+                            wp.int32(m_wn_res),
+                            m_wn_inv_dx,
+                            wp.float32(m_wn_pad_s),
+                            pen_c,
+                        ],
+                        device=dev,
+                    )
 
     return np.asarray(pen_wp.numpy(), dtype=np.float64), (np.asarray(cross_wp.numpy()) > 0)
 
@@ -4163,6 +4309,7 @@ def _finish_step_post_free(
                 )
 
     step_s: float | None = None
+    uncertified_slide_reasons: list[str] = []
     if guides:
         mx0, mx1, my0, my1, ms0, ms1 = m_bounds
         length = max(ms1 - ms0, 1.0e-3)
@@ -4505,8 +4652,27 @@ def _finish_step_post_free(
                             f"near t={worst_t:.4f} mm"
                         ),
                     )
+            elif not all_wt_guide:
+                non_wt_names = [
+                    m.name for m in moving_parts if not bool(m.watertight)
+                ] + ([] if bool(gpart.watertight) else [gname])
+                if non_wt_names or active_ivs:
+                    if non_wt_names and not has_m3d:
+                        why = f"non-watertight ({', '.join(non_wt_names)}) and manifold3d unavailable"
+                    elif non_wt_names:
+                        why = f"non-watertight ({', '.join(non_wt_names)})"
+                    else:
+                        why = "manifold3d unavailable"
+                    uncertified_slide_reasons.append(f"guide {gname}: {why}")
             if overall_min_gap == float("inf"):
                 overall_min_gap = 0.0
+
+    pass_note = (
+        f"sampled-only sliding check (step {step_s:g} mm); continuous overlap "
+        f"certification skipped ({'; '.join(uncertified_slide_reasons)})"
+        if uncertified_slide_reasons and step_s is not None
+        else ""
+    )
 
     return SequenceStepResult(
         passed=True,
@@ -4525,6 +4691,7 @@ def _finish_step_post_free(
         n_evals=total_evals,
         gpu_evals=gpu_evals,
         wall_ms=(time.perf_counter() - t0) * 1.0e3,
+        note=pass_note,
     )
 
 
